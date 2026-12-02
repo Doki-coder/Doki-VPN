@@ -8,14 +8,12 @@ import 'package:fl_clash/providers/providers.dart';
 import 'package:fl_clash/ui/icons/icons.dart';
 import 'package:fl_clash/views/dashboard/dashboard.dart';
 import 'package:fl_clash/views/dashboard/doki_country.dart';
-import 'package:fl_clash/views/dashboard/widgets/live_status.dart';
 import 'package:fl_clash/views/doki_glass.dart';
 import 'package:fl_clash/views/proxies/card.dart' show selectGroupProxy;
 import 'package:fl_clash/widgets/widgets.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:prism_ui/prism_ui.dart';
 
 const _mapWidth = 1000.0;
 const _mapHeight = 520.0;
@@ -28,12 +26,85 @@ Rect _dokiMapRect(Size size) {
   ).toDouble();
   final width = _mapWidth * scale;
   final height = _mapHeight * scale;
+  final freeHeight = math.max(0.0, size.height - height).toDouble();
   return Rect.fromLTWH(
     (size.width - width) / 2,
-    (size.height - height) / 2,
+    freeHeight * 0.38,
     width,
     height,
   );
+}
+
+Color _dokiPingColor(BuildContext context, int? delay) {
+  if (delay == null || delay <= 0) {
+    return context.colorScheme.onSurfaceVariant;
+  }
+  if (delay <= 200) return context.colorScheme.success;
+  if (delay <= 500) return context.colorScheme.warning;
+  return context.colorScheme.error;
+}
+
+({
+  Map<String, Offset> anchors,
+  Map<String, Offset> positions,
+}) _dokiMarkerLayout(
+  List<_DokiCountrySummary> summaries,
+  Rect mapRect,
+) {
+  final anchors = <String, Offset>{
+    for (final summary in summaries)
+      summary.country.code: Offset(
+        mapRect.left +
+            (summary.country.longitude + 180) / 360 * mapRect.width,
+        mapRect.top +
+            (82 - summary.country.latitude) / 142 * mapRect.height,
+      ),
+  };
+  final positions = <String, Offset>{};
+  final remaining = anchors.keys.toSet();
+
+  while (remaining.isNotEmpty) {
+    final seed = remaining.first;
+    remaining.remove(seed);
+    final cluster = <String>{seed};
+    var expanded = true;
+    while (expanded) {
+      expanded = false;
+      for (final candidate in remaining.toList()) {
+        final point = anchors[candidate]!;
+        if (cluster.any((code) => anchors[code]!.distanceTo(point) < 28)) {
+          cluster.add(candidate);
+          remaining.remove(candidate);
+          expanded = true;
+        }
+      }
+    }
+
+    if (cluster.length == 1) {
+      positions[seed] = anchors[seed]!;
+      continue;
+    }
+
+    final ordered = cluster.toList()..sort();
+    final center = ordered
+            .map((code) => anchors[code]!)
+            .reduce((a, b) => a + b) /
+        ordered.length.toDouble();
+    final radius = math.max(18.0, ordered.length * 7.0).toDouble();
+    for (var index = 0; index < ordered.length; index++) {
+      final angle = -math.pi / 2 + 2 * math.pi * index / ordered.length;
+      positions[ordered[index]] = Offset(
+        (center.dx + math.cos(angle) * radius)
+            .clamp(mapRect.left + 17, mapRect.right - 17)
+            .toDouble(),
+        (center.dy + math.sin(angle) * radius)
+            .clamp(mapRect.top + 17, mapRect.bottom - 17)
+            .toDouble(),
+      );
+    }
+  }
+
+  return (anchors: anchors, positions: positions);
 }
 
 class DokiMapView extends ConsumerStatefulWidget {
@@ -48,7 +119,6 @@ class _DokiMapViewState extends ConsumerState<DokiMapView> {
   late final Future<List<_DokiCountryPolygon>> _worldMap = _loadWorldMap();
   _DokiMapTab _tab = _DokiMapTab.map;
   String? _selectedCountryCode;
-  String _searchQuery = '';
 
   @override
   void dispose() {
@@ -94,7 +164,7 @@ class _DokiMapViewState extends ConsumerState<DokiMapView> {
               .toUpperCase() ??
           '';
     }
-    if (code.length != 2 || code == '-9') return null;
+    if (code.length != 2 || code == '-9' || code == 'AQ') return null;
 
     final type = geometry['type'];
     final coordinates = geometry['coordinates'];
@@ -193,12 +263,15 @@ class _DokiMapViewState extends ConsumerState<DokiMapView> {
     return summaries;
   }
 
-  void _zoom(double factor) {
+  void _zoom(double factor, Size viewportSize) {
     final currentScale = _mapController.value.getMaxScaleOnAxis();
     final nextScale = (currentScale * factor).clamp(1.0, 3.2).toDouble();
     final relativeScale = nextScale / currentScale;
+    final center = Offset(viewportSize.width / 2, viewportSize.height / 2);
     _mapController.value = _mapController.value.clone()
-      ..scale(relativeScale);
+      ..translate(center.dx, center.dy)
+      ..scaleByDouble(relativeScale, relativeScale, 1, 1)
+      ..translate(-center.dx, -center.dy);
   }
 
   void _resetMap() {
@@ -223,10 +296,7 @@ class _DokiMapViewState extends ConsumerState<DokiMapView> {
         },
         onShowNetworkStats: () {
           Navigator.of(sheetContext).pop();
-          showNestedSheet<void>(
-            context,
-            builder: (_) => const DashboardView(),
-          );
+          _openNetworkOverview();
         },
       ),
     );
@@ -237,6 +307,13 @@ class _DokiMapViewState extends ConsumerState<DokiMapView> {
       _selectedCountryCode = countryCode;
       _tab = _DokiMapTab.map;
     });
+  }
+
+  void _openNetworkOverview() {
+    showNestedSheet<void>(
+      context,
+      builder: (_) => const DashboardView(),
+    );
   }
 
   void _openProfiles() {
@@ -284,7 +361,15 @@ class _DokiMapViewState extends ConsumerState<DokiMapView> {
           ],
         ),
         const Spacer(),
-        const SizedBox(width: 40),
+        DokiGlassSurface(
+          radius: 24,
+          padding: const EdgeInsets.all(4),
+          child: IconButton(
+            tooltip: context.appLocalizations.dokiNetworkStats,
+            onPressed: _openNetworkOverview,
+            icon: const GlyphIcon(AppGlyphs.dashboard),
+          ),
+        ),
       ],
     );
   }
@@ -295,15 +380,7 @@ class _DokiMapViewState extends ConsumerState<DokiMapView> {
     final groups = ref.watch(groupsProvider);
     final profiles = ref.watch(profilesProvider);
     final allSummaries = _summarizeCountries(groups);
-    final summaries = allSummaries
-        .where((summary) {
-          if (_searchQuery.isEmpty) return true;
-          final query = _searchQuery.toLowerCase();
-          return summary.country.code.toLowerCase().contains(query) ||
-              summary.country.englishName.toLowerCase().contains(query) ||
-              summary.country.persianName.contains(_searchQuery);
-        })
-        .toList(growable: false);
+    final summaries = allSummaries;
     final selected = _selectedSummary(summaries);
     final totalConfigs = {
       for (final group in groups)
@@ -317,50 +394,53 @@ class _DokiMapViewState extends ConsumerState<DokiMapView> {
 
     return Scaffold(
       titleWidget: _buildTitle(context),
-      searchState: AppBarSearchState(
-        onSearch: (value) => setState(() => _searchQuery = value),
-      ),
-      statusActions: const [LiveStatusButton()],
-      body: Column(
-        children: [
-          Padding(
-            padding: const EdgeInsetsDirectional.fromSTEB(16, 8, 16, 8),
-            child: SegmentedControl<_DokiMapTab>(
-              segments: [
-                (_DokiMapTab.configs, localizations.dokiConfigs),
-                (_DokiMapTab.countries, localizations.dokiCountries),
-                (_DokiMapTab.map, localizations.dokiMap),
-              ],
-              value: _tab,
-              onChanged: (value) {
-                if (value == _DokiMapTab.configs) {
-                  _openProfiles();
-                } else {
-                  setState(() => _tab = value);
-                }
+      body: AppBarClearance(
+        child: Column(
+          children: [
+            Padding(
+              padding: EdgeInsetsDirectional.fromSTEB(
+                16,
+                context.contentTopPadding - context.appBarInset,
+                16,
+                8,
+              ),
+              child: SegmentedControl<_DokiMapTab>(
+                segments: [
+                  (_DokiMapTab.configs, localizations.dokiConfigs),
+                  (_DokiMapTab.countries, localizations.dokiCountries),
+                  (_DokiMapTab.map, localizations.dokiMap),
+                ],
+                value: _tab,
+                onChanged: (value) {
+                  if (value == _DokiMapTab.configs) {
+                    _openProfiles();
+                  } else {
+                    setState(() => _tab = value);
+                  }
+                },
+              ),
+            ),
+            Expanded(
+              child: switch (_tab) {
+                _DokiMapTab.map => _buildMap(
+                  context,
+                  summaries,
+                  selected,
+                  totalConfigs: totalConfigs,
+                  countryCount: allSummaries.length,
+                  profileCount: profiles.length,
+                  isPersian: isPersian,
+                ),
+                _DokiMapTab.countries => _buildCountryList(
+                  context,
+                  summaries,
+                  isPersian: isPersian,
+                ),
+                _DokiMapTab.configs => const SizedBox.shrink(),
               },
             ),
-          ),
-          Expanded(
-            child: switch (_tab) {
-              _DokiMapTab.map => _buildMap(
-                context,
-                summaries,
-                selected,
-                totalConfigs: totalConfigs,
-                countryCount: allSummaries.length,
-                profileCount: profiles.length,
-                isPersian: isPersian,
-              ),
-              _DokiMapTab.countries => _buildCountryList(
-                context,
-                summaries,
-                isPersian: isPersian,
-              ),
-              _DokiMapTab.configs => const SizedBox.shrink(),
-            },
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -397,6 +477,8 @@ class _DokiMapViewState extends ConsumerState<DokiMapView> {
                 future: _worldMap,
                 builder: (context, snapshot) {
                   final polygons = snapshot.data ?? const [];
+                  final mapRect = _dokiMapRect(size);
+                  final markerLayout = _dokiMarkerLayout(summaries, mapRect);
                   return InteractiveViewer(
                     transformationController: _mapController,
                     minScale: 1,
@@ -425,12 +507,24 @@ class _DokiMapViewState extends ConsumerState<DokiMapView> {
                               child: const SizedBox.expand(),
                             ),
                           ),
+                          Positioned.fill(
+                            child: CustomPaint(
+                              painter: _DokiMarkerConnectorPainter(
+                                anchors: markerLayout.anchors,
+                                positions: markerLayout.positions,
+                                color: colorScheme.primary.withValues(
+                                  alpha: 0.46,
+                                ),
+                              ),
+                            ),
+                          ),
                           for (final summary in summaries)
                             _buildCountryMarker(
                               context,
                               summary,
                               selectedCode: selected?.country.code,
-                              mapSize: size,
+                              markerPosition:
+                                  markerLayout.positions[summary.country.code]!,
                               isPersian: isPersian,
                             ),
                         ],
@@ -453,7 +547,7 @@ class _DokiMapViewState extends ConsumerState<DokiMapView> {
                       children: [
                         IconButton(
                           tooltip: context.appLocalizations.dokiZoomIn,
-                          onPressed: () => _zoom(1.25),
+                          onPressed: () => _zoom(1.25, size),
                           icon: const GlyphIcon(AppGlyphs.add),
                         ),
                         SizedBox(
@@ -464,7 +558,7 @@ class _DokiMapViewState extends ConsumerState<DokiMapView> {
                         ),
                         IconButton(
                           tooltip: context.appLocalizations.dokiZoomOut,
-                          onPressed: () => _zoom(0.8),
+                          onPressed: () => _zoom(0.8, size),
                           icon: const GlyphIcon(AppGlyphs.remove),
                         ),
                       ],
@@ -484,7 +578,7 @@ class _DokiMapViewState extends ConsumerState<DokiMapView> {
             PositionedDirectional(
               start: 12,
               end: 12,
-              bottom: 12,
+              bottom: 12 + context.bottomInset,
               child: selected == null
                   ? _buildEmptyCountryCard(
                       context,
@@ -508,19 +602,14 @@ class _DokiMapViewState extends ConsumerState<DokiMapView> {
     BuildContext context,
     _DokiCountrySummary summary, {
     required String? selectedCode,
-    required Size mapSize,
+    required Offset markerPosition,
     required bool isPersian,
   }) {
     final isSelected = summary.country.code == selectedCode;
-    final mapRect = _dokiMapRect(mapSize);
-    final x = mapRect.left +
-        (summary.country.longitude + 180) / 360 * mapRect.width;
-    final y = mapRect.top +
-        (82 - summary.country.latitude) / 142 * mapRect.height;
     final markerSize = isSelected ? 24.0 : 13.0;
     return Positioned(
-      left: x - 17,
-      top: y - 17,
+      left: markerPosition.dx - 17,
+      top: markerPosition.dy - 17,
       child: Semantics(
         button: true,
         label: summary.country.displayName(persian: isPersian),
@@ -610,9 +699,7 @@ class _DokiMapViewState extends ConsumerState<DokiMapView> {
                         ? localizations.dokiPingUnavailable
                         : '${summary.bestDelay} ms',
                     label: localizations.dokiBestPing,
-                    valueColor: summary.bestDelay == null
-                        ? null
-                        : context.colorScheme.success,
+                    valueColor: _dokiPingColor(context, summary.bestDelay),
                   ),
                 ),
               ],
@@ -732,7 +819,12 @@ class _DokiMapViewState extends ConsumerState<DokiMapView> {
       );
     }
     return ListView.separated(
-      padding: const EdgeInsetsDirectional.fromSTEB(16, 8, 16, 24),
+      padding: EdgeInsetsDirectional.fromSTEB(
+        16,
+        8,
+        16,
+        24 + context.bottomInset,
+      ),
       itemCount: summaries.length,
       separatorBuilder: (_, _) => const SizedBox(height: 8),
       itemBuilder: (context, index) {
@@ -764,9 +856,7 @@ class _DokiMapViewState extends ConsumerState<DokiMapView> {
               style: AppTextStyle.subheadline
                   .of(context, emphasized: true)
                   .copyWith(
-                    color: summary.bestDelay == null
-                        ? context.colorScheme.onSurfaceVariant
-                        : context.colorScheme.success,
+                    color: _dokiPingColor(context, summary.bestDelay),
                   ),
             ),
           ),
@@ -795,7 +885,7 @@ class _DokiQuickMenuSheet extends StatelessWidget {
           16,
           context.appBarInset + 8,
           16,
-          24,
+          24 + context.bottomInset,
         ),
         children: [
           for (final item in <({Glyph glyph, String label, VoidCallback onTap})>[
@@ -905,23 +995,27 @@ class _DokiCountryServersSheet extends ConsumerWidget {
               entry.entry.group.type.isComputedSelected,
         )
         .toList();
-    final firstSelectable = selectable.isEmpty ? null : selectable.first;
     selectable.sort((a, b) {
       final aDelay = a.delay ?? 1 << 30;
       final bDelay = b.delay ?? 1 << 30;
       return aDelay.compareTo(bDelay);
     });
+    final firstSelectable = selectable.isEmpty ? null : selectable.first;
     final measured = selectable
         .where((entry) => entry.delay != null && entry.delay! > 0)
         .toList();
     // A server must remain connectable before its first latency probe.
     final best = measured.isEmpty ? firstSelectable : measured.first;
-    final isRunning = ref.watch(isStartProvider);
 
     return Scaffold(
       title: summary.country.displayName(persian: isPersian),
       body: ListView(
-        padding: const EdgeInsetsDirectional.fromSTEB(16, 8, 16, 24),
+        padding: EdgeInsetsDirectional.fromSTEB(
+          16,
+          8,
+          16,
+          24 + context.bottomInset,
+        ),
         children: [
           DokiGlassSurface(
             radius: 24,
@@ -964,9 +1058,7 @@ class _DokiCountryServersSheet extends ConsumerWidget {
                               ? localizations.dokiPingUnavailable
                               : '${summary.bestDelay} ms',
                           label: localizations.dokiBestPing,
-                          valueColor: summary.bestDelay == null
-                              ? null
-                              : context.colorScheme.success,
+                          valueColor: _dokiPingColor(context, summary.bestDelay),
                         ),
                       ),
                     ],
@@ -983,15 +1075,14 @@ class _DokiCountryServersSheet extends ConsumerWidget {
                                     groupName: best.entry.group.name,
                                     proxyName: best.entry.proxy.name,
                                   );
+                              if (!context.mounted) return;
                               final selectedProxy = ref.read(
-                                selectedProxyNameProvider(
-                                  best.entry.group.name,
-                                ),
+                                proxyNameProvider(best.entry.group.name),
                               );
                               if (selectedProxy != best.entry.proxy.name) {
                                 return;
                               }
-                              if (!isRunning) {
+                              if (!ref.read(isStartProvider)) {
                                 ref
                                     .read(commonActionProvider.notifier)
                                     .toggleRunning();
@@ -1114,15 +1205,45 @@ class _DokiServerRow extends ConsumerWidget {
             style: AppTextStyle.subheadline
                 .of(context, emphasized: true)
                 .copyWith(
-                  color: delay == null || delay <= 0
-                      ? context.colorScheme.onSurfaceVariant
-                      : context.colorScheme.success,
+                  color: _dokiPingColor(context, delay),
                 ),
           ),
       ),
       ),
     );
   }
+}
+
+
+class _DokiMarkerConnectorPainter extends CustomPainter {
+  const _DokiMarkerConnectorPainter({
+    required this.anchors,
+    required this.positions,
+    required this.color,
+  });
+
+  final Map<String, Offset> anchors;
+  final Map<String, Offset> positions;
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = color
+      ..strokeWidth = 1.1
+      ..style = PaintingStyle.stroke;
+    for (final entry in positions.entries) {
+      final anchor = anchors[entry.key];
+      if (anchor == null || anchor.distanceTo(entry.value) < 4) continue;
+      canvas.drawLine(anchor, entry.value, paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _DokiMarkerConnectorPainter oldDelegate) =>
+      !identical(anchors, oldDelegate.anchors) ||
+      !identical(positions, oldDelegate.positions) ||
+      color != oldDelegate.color;
 }
 
 class _DokiCountryBucket {
@@ -1194,6 +1315,7 @@ class _DokiWorldMapPainter extends CustomPainter {
     canvas.save();
     canvas.translate(mapRect.left, mapRect.top);
     canvas.scale(scale, scale);
+    canvas.clipRect(const Rect.fromLTWH(0, 0, _mapWidth, _mapHeight));
     if (polygons.isEmpty) {
       _paintFallbackContinents(canvas);
     } else {
