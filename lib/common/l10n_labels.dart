@@ -1,4 +1,5 @@
 import 'package:fl_clash/enum/enum.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:prism_ui/color.dart';
 
@@ -7,6 +8,18 @@ import 'app_localizations.dart';
 extension PageLabelL10n on PageLabel {
   String get label {
     final appLocalizations = currentAppLocalizations;
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      return switch (this) {
+        PageLabel.dashboard => appLocalizations.dokiMap,
+        PageLabel.proxies => appLocalizations.dokiRouting,
+        PageLabel.profiles => appLocalizations.profiles,
+        PageLabel.tools => appLocalizations.dokiSettings,
+        PageLabel.logs => appLocalizations.logs,
+        PageLabel.requests => appLocalizations.requests,
+        PageLabel.resources => appLocalizations.resources,
+        PageLabel.dns => appLocalizations.dnsQueries,
+      };
+    }
     return switch (this) {
       PageLabel.dashboard => appLocalizations.dashboard,
       PageLabel.proxies => appLocalizations.proxies,
@@ -145,6 +158,7 @@ extension LocaleL10n on Locale {
       'ko' => appLocalizations.ko,
       'ru' => appLocalizations.ru,
       'zh' => appLocalizations.zhCN,
+      'fa' => appLocalizations.fa,
       final code => code,
     };
   }

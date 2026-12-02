@@ -96,7 +96,9 @@ class _ToolViewState extends ConsumerState<ToolsView> {
       _getOtherList(developerMode),
     ];
     return Scaffold(
-      title: context.appLocalizations.tools,
+      title: system.isAndroid
+          ? context.appLocalizations.dokiSettings
+          : context.appLocalizations.tools,
       body: Builder(
         builder: (context) => PrismListView(
           key: toolsStoreKey,

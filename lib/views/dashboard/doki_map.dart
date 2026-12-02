@@ -1,0 +1,1239 @@
+import 'dart:convert';
+
+import 'package:fl_clash/common/common.dart';
+import 'package:fl_clash/enum/enum.dart';
+import 'package:fl_clash/models/models.dart';
+import 'package:fl_clash/providers/providers.dart';
+import 'package:fl_clash/ui/icons/icons.dart';
+import 'package:fl_clash/views/dashboard/dashboard.dart';
+import 'package:fl_clash/views/dashboard/doki_country.dart';
+import 'package:fl_clash/views/dashboard/widgets/live_status.dart';
+import 'package:fl_clash/views/proxies/card.dart' show selectGroupProxy;
+import 'package:fl_clash/widgets/widgets.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:prism_ui/prism_ui.dart';
+
+const _mapWidth = 1000.0;
+const _mapHeight = 520.0;
+
+class DokiMapView extends ConsumerStatefulWidget {
+  const DokiMapView({super.key});
+
+  @override
+  ConsumerState<DokiMapView> createState() => _DokiMapViewState();
+}
+
+class _DokiMapViewState extends ConsumerState<DokiMapView> {
+  final _mapController = TransformationController();
+  late final Future<List<_DokiCountryPolygon>> _worldMap = _loadWorldMap();
+  _DokiMapTab _tab = _DokiMapTab.map;
+  String? _selectedCountryCode;
+  String _searchQuery = '';
+
+  @override
+  void dispose() {
+    _mapController.dispose();
+    super.dispose();
+  }
+
+  Future<List<_DokiCountryPolygon>> _loadWorldMap() async {
+    try {
+      final raw = await rootBundle.loadString(
+        'assets/maps/world-110m.geojson',
+      );
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map<String, dynamic>) return const [];
+      final features = decoded['features'];
+      if (features is! List) return const [];
+      return [
+        for (final feature in features)
+          if (feature is Map<String, dynamic>)
+            if (_countryPolygonFromFeature(feature) case final polygon?)
+              polygon,
+      ];
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  _DokiCountryPolygon? _countryPolygonFromFeature(
+    Map<String, dynamic> feature,
+  ) {
+    final properties = feature['properties'];
+    final geometry = feature['geometry'];
+    if (properties is! Map || geometry is! Map) return null;
+    final rawCode = properties['ISO_A2'] ??
+        properties['iso_a2'] ??
+        properties['ISO3166-1-Alpha-2'];
+    var code = rawCode?.toString().toUpperCase() ?? '';
+    if (code.length != 2 || code == '-9') {
+      code = (properties['ISO_A2_EH'] ??
+                  properties['iso_a2_eh'] ??
+                  properties['ISO3166-1-Alpha-2'])
+              ?.toString()
+              .toUpperCase() ??
+          '';
+    }
+    if (code.length != 2 || code == '-9') return null;
+
+    final type = geometry['type'];
+    final coordinates = geometry['coordinates'];
+    final polygons = <dynamic>[];
+    if (type == 'Polygon' && coordinates is List) {
+      polygons.add(coordinates);
+    } else if (type == 'MultiPolygon' && coordinates is List) {
+      polygons.addAll(coordinates);
+    } else {
+      return null;
+    }
+
+    final path = Path();
+    var hasPoints = false;
+    for (final polygon in polygons) {
+      if (polygon is! List || polygon.isEmpty) continue;
+      final outerRing = polygon.first;
+      if (outerRing is! List || outerRing.length < 3) continue;
+      double? previousLongitude;
+      var started = false;
+      for (final coordinate in outerRing) {
+        if (coordinate is! List || coordinate.length < 2) continue;
+        final longitude = (coordinate[0] as num).toDouble();
+        final latitude = (coordinate[1] as num).toDouble();
+        final point = _project(longitude, latitude);
+        if (previousLongitude != null &&
+            (longitude - previousLongitude).abs() > 180) {
+          if (started) path.close();
+          path.moveTo(point.dx, point.dy);
+          started = true;
+        } else if (!started) {
+          path.moveTo(point.dx, point.dy);
+          started = true;
+        } else {
+          path.lineTo(point.dx, point.dy);
+        }
+        previousLongitude = longitude;
+        hasPoints = true;
+      }
+      if (started) path.close();
+    }
+    if (!hasPoints) return null;
+    return _DokiCountryPolygon(code: code, path: path);
+  }
+
+  Offset _project(double longitude, double latitude) => Offset(
+    (longitude + 180) / 360 * _mapWidth,
+    (82 - latitude) / 142 * _mapHeight,
+  );
+
+  List<_DokiCountrySummary> _summarizeCountries(List<Group> groups) {
+    final buckets = <String, _DokiCountryBucket>{};
+    for (final group in groups) {
+      for (final proxy in group.all) {
+        if (GroupTypeExtension.getGroupType(proxy.type) != null) continue;
+        if (const {'direct', 'reject', 'reject-drop', 'pass', 'dns'}
+            .contains(proxy.type.toLowerCase())) {
+          continue;
+        }
+        final country = detectDokiCountry(proxy.name);
+        if (country == null) continue;
+        final bucket = buckets.putIfAbsent(
+          country.code,
+          () => _DokiCountryBucket(country),
+        );
+        if (!bucket.proxyNames.add(proxy.name)) continue;
+        final delay = ref.watch(
+          delayProvider(proxyName: proxy.name, testUrl: group.testUrl),
+        );
+        bucket.entries.add(_DokiCountryProxy(group: group, proxy: proxy));
+        if (delay != null && delay > 0) {
+          final previous = bucket.bestDelay;
+          if (previous == null || delay < previous) bucket.bestDelay = delay;
+        }
+      }
+    }
+    final summaries = [
+      for (final bucket in buckets.values)
+        _DokiCountrySummary(
+          country: bucket.country,
+          count: bucket.proxyNames.length,
+          bestDelay: bucket.bestDelay,
+          entries: List.unmodifiable(bucket.entries),
+        ),
+    ];
+    if (summaries.any((summary) => summary.bestDelay != null)) {
+      summaries.sort((a, b) {
+        final aDelay = a.bestDelay ?? 1 << 30;
+        final bDelay = b.bestDelay ?? 1 << 30;
+        final byDelay = aDelay.compareTo(bDelay);
+        return byDelay == 0
+            ? a.country.englishName.compareTo(b.country.englishName)
+            : byDelay;
+      });
+    }
+    return summaries;
+  }
+
+  void _zoom(double factor) {
+    final currentScale = _mapController.value.getMaxScaleOnAxis();
+    final nextScale = (currentScale * factor).clamp(1.0, 3.2).toDouble();
+    final relativeScale = nextScale / currentScale;
+    _mapController.value = _mapController.value.clone()
+      ..scale(relativeScale);
+  }
+
+  void _resetMap() {
+    _mapController.value = _mapController.value.clone()..setIdentity();
+  }
+
+  void _openCountryServers(_DokiCountrySummary summary) {
+    showNestedSheet<void>(
+      context,
+      detents: const [0.96],
+      builder: (_) => _DokiCountryServersSheet(summary: summary),
+    );
+  }
+
+  void _openMenu() {
+    showNestedSheet<void>(
+      context,
+      builder: (sheetContext) => _DokiQuickMenuSheet(
+        onSelect: (pageLabel) {
+          Navigator.of(sheetContext).pop();
+          ref.read(currentPageLabelProvider.notifier).toPage(pageLabel);
+        },
+        onShowNetworkStats: () {
+          Navigator.of(sheetContext).pop();
+          showNestedSheet<void>(
+            context,
+            builder: (_) => const DashboardView(),
+          );
+        },
+      ),
+    );
+  }
+
+  void _selectCountry(String countryCode) {
+    setState(() {
+      _selectedCountryCode = countryCode;
+      _tab = _DokiMapTab.map;
+    });
+  }
+
+  void _openProfiles() {
+    ref.read(currentPageLabelProvider.notifier).toPage(PageLabel.profiles);
+  }
+
+  Widget _buildTitle(BuildContext context) {
+    final colorScheme = context.colorScheme;
+    return Row(
+      children: [
+        IconButton(
+          tooltip: context.appLocalizations.dokiMenu,
+          onPressed: _openMenu,
+          icon: GlyphIcon(AppGlyphs.sidebar(0.0)),
+        ),
+        const Spacer(),
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          spacing: 8,
+          children: [
+            Container(
+              width: 28,
+              height: 28,
+              decoration: ShapeDecoration(
+                color: colorScheme.primary,
+                shape: AppShape.all(AppCorner.sm),
+              ),
+              child: Center(
+                child: Text(
+                  'D',
+                  style: AppTextStyle.headline
+                      .of(context, emphasized: true)
+                      .copyWith(color: colorScheme.onPrimary),
+                ),
+              ),
+            ),
+            Text(
+              'Doki',
+              style: AppTextStyle.title2.of(context, emphasized: true),
+            ),
+          ],
+        ),
+        const Spacer(),
+        const SizedBox(width: 40),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final localizations = context.appLocalizations;
+    final groups = ref.watch(groupsProvider);
+    final profiles = ref.watch(profilesProvider);
+    final allSummaries = _summarizeCountries(groups);
+    final summaries = allSummaries
+        .where((summary) {
+          if (_searchQuery.isEmpty) return true;
+          final query = _searchQuery.toLowerCase();
+          return summary.country.code.toLowerCase().contains(query) ||
+              summary.country.englishName.toLowerCase().contains(query) ||
+              summary.country.persianName.contains(_searchQuery);
+        })
+        .toList(growable: false);
+    final selected = _selectedSummary(summaries);
+    final totalConfigs = {
+      for (final group in groups)
+        for (final proxy in group.all)
+          if (GroupTypeExtension.getGroupType(proxy.type) == null &&
+              !const {'direct', 'reject', 'reject-drop', 'pass', 'dns'}
+                  .contains(proxy.type.toLowerCase()))
+            proxy.name,
+    }.length;
+    final isPersian = localizations.localeName == 'fa';
+
+    return Scaffold(
+      titleWidget: _buildTitle(context),
+      searchState: AppBarSearchState(
+        onSearch: (value) => setState(() => _searchQuery = value),
+      ),
+      statusActions: const [LiveStatusButton()],
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsetsDirectional.fromSTEB(16, 8, 16, 8),
+            child: SegmentedControl<_DokiMapTab>(
+              segments: [
+                (_DokiMapTab.configs, localizations.dokiConfigs),
+                (_DokiMapTab.countries, localizations.dokiCountries),
+                (_DokiMapTab.map, localizations.dokiMap),
+              ],
+              value: _tab,
+              onChanged: (value) {
+                if (value == _DokiMapTab.configs) {
+                  _openProfiles();
+                } else {
+                  setState(() => _tab = value);
+                }
+              },
+            ),
+          ),
+          Expanded(
+            child: switch (_tab) {
+              _DokiMapTab.map => _buildMap(
+                context,
+                summaries,
+                selected,
+                totalConfigs: totalConfigs,
+                countryCount: allSummaries.length,
+                profileCount: profiles.length,
+                isPersian: isPersian,
+              ),
+              _DokiMapTab.countries => _buildCountryList(
+                context,
+                summaries,
+                isPersian: isPersian,
+              ),
+              _DokiMapTab.configs => const SizedBox.shrink(),
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  _DokiCountrySummary? _selectedSummary(
+    List<_DokiCountrySummary> summaries,
+  ) {
+    final selectedCode = _selectedCountryCode;
+    if (selectedCode == null) return null;
+    for (final summary in summaries) {
+      if (summary.country.code == selectedCode) return summary;
+    }
+    return null;
+  }
+
+  Widget _buildMap(
+    BuildContext context,
+    List<_DokiCountrySummary> summaries,
+    _DokiCountrySummary? selected, {
+    required int totalConfigs,
+    required int countryCount,
+    required int profileCount,
+    required bool isPersian,
+  }) {
+    final colorScheme = context.colorScheme;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final size = Size(constraints.maxWidth, constraints.maxHeight);
+        return Stack(
+          clipBehavior: Clip.none,
+          children: [
+            Positioned.fill(
+              child: FutureBuilder<List<_DokiCountryPolygon>>(
+                future: _worldMap,
+                builder: (context, snapshot) {
+                  final polygons = snapshot.data ?? const [];
+                  return InteractiveViewer(
+                    transformationController: _mapController,
+                    minScale: 1,
+                    maxScale: 3.2,
+                    boundaryMargin: const EdgeInsets.all(72),
+                    child: SizedBox(
+                      width: size.width,
+                      height: size.height,
+                      child: Stack(
+                        children: [
+                          Positioned.fill(
+                            child: CustomPaint(
+                              painter: _DokiWorldMapPainter(
+                                polygons: polygons,
+                                selectedCountryCode: selected?.country.code,
+                                landColor: colorScheme.brightness == Brightness.dark
+                                    ? const Color(0xFF24384C)
+                                    : const Color(0xFFD8E2EC),
+                                borderColor: colorScheme.brightness == Brightness.dark
+                                    ? const Color(0xFF0D1C2A)
+                                    : const Color(0xFFB7C6D5),
+                                selectedColor: colorScheme.primary.withValues(
+                                  alpha: 0.32,
+                                ),
+                              ),
+                              child: const SizedBox.expand(),
+                            ),
+                          ),
+                          for (final summary in summaries)
+                            _buildCountryMarker(
+                              context,
+                              summary,
+                              selectedCode: selected?.country.code,
+                              mapSize: size,
+                              isPersian: isPersian,
+                            ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+            PositionedDirectional(
+              end: 14,
+              top: 16,
+              child: Column(
+                spacing: 8,
+                children: [
+                  Card(
+                    radius: AppCorner.md,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        IconButton(
+                          tooltip: context.appLocalizations.dokiZoomIn,
+                          onPressed: () => _zoom(1.25),
+                          icon: const GlyphIcon(AppGlyphs.add),
+                        ),
+                        SizedBox(
+                          height: 1,
+                          child: ColoredBox(
+                            color: context.colorScheme.outlineVariant,
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: context.appLocalizations.dokiZoomOut,
+                          onPressed: () => _zoom(0.8),
+                          icon: const GlyphIcon(AppGlyphs.remove),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Card(
+                    radius: AppCorner.md,
+                    child: IconButton(
+                      tooltip: context.appLocalizations.dokiResetMap,
+                      onPressed: _resetMap,
+                      icon: const GlyphIcon(AppGlyphs.locate),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            PositionedDirectional(
+              start: 12,
+              end: 12,
+              bottom: 12,
+              child: selected == null
+                  ? _buildEmptyCountryCard(
+                      context,
+                      totalConfigs: totalConfigs,
+                      countryCount: countryCount,
+                      profileCount: profileCount,
+                    )
+                  : _buildSelectedCountryCard(
+                      context,
+                      selected,
+                      isPersian: isPersian,
+                    ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildCountryMarker(
+    BuildContext context,
+    _DokiCountrySummary summary, {
+    required String? selectedCode,
+    required Size mapSize,
+    required bool isPersian,
+  }) {
+    final isSelected = summary.country.code == selectedCode;
+    final x = (summary.country.longitude + 180) / 360 * mapSize.width;
+    final y = (82 - summary.country.latitude) / 142 * mapSize.height;
+    final markerSize = isSelected ? 24.0 : 13.0;
+    return Positioned(
+      left: x - 17,
+      top: y - 17,
+      child: Semantics(
+        button: true,
+        label: summary.country.displayName(persian: isPersian),
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () => _selectCountry(summary.country.code),
+          child: SizedBox(
+            width: 34,
+            height: 34,
+            child: Center(
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 180),
+                width: markerSize,
+                height: markerSize,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: context.colorScheme.primary,
+                  border: Border.all(
+                    color: context.colorScheme.onPrimary,
+                    width: isSelected ? 3 : 2,
+                  ),
+                  boxShadow: [
+                    BoxShadow(
+                      color: context.colorScheme.primary.withValues(
+                        alpha: isSelected ? 0.48 : 0.28,
+                      ),
+                      blurRadius: isSelected ? 18 : 10,
+                      spreadRadius: isSelected ? 3 : 1,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSelectedCountryCard(
+    BuildContext context,
+    _DokiCountrySummary summary, {
+    required bool isPersian,
+  }) {
+    final localizations = context.appLocalizations;
+    return Card(
+      radius: AppCorner.xl,
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              children: [
+                EmojiText(
+                  summary.country.flagEmoji,
+                  style: AppTextStyle.title1.of(context),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    summary.country.displayName(persian: isPersian),
+                    style: AppTextStyle.title2.of(context, emphasized: true),
+                  ),
+                ),
+                Chip(label: localizations.dokiSelected),
+              ],
+            ),
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                Expanded(
+                  child: _DokiMetric(
+                    glyph: AppGlyphs.layers,
+                    value: summary.count.toString(),
+                    label: localizations.dokiConfigCount,
+                  ),
+                ),
+                Container(
+                  width: 1,
+                  height: 38,
+                  color: context.colorScheme.outlineVariant,
+                ),
+                Expanded(
+                  child: _DokiMetric(
+                    glyph: AppGlyphs.speed,
+                    value: summary.bestDelay == null
+                        ? localizations.dokiPingUnavailable
+                        : '${summary.bestDelay} ms',
+                    label: localizations.dokiBestPing,
+                    valueColor: summary.bestDelay == null
+                        ? null
+                        : context.colorScheme.success,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 16),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton(
+                onPressed: () => _openCountryServers(summary),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(localizations.dokiViewServers),
+                    const GlyphIcon(AppGlyphs.chevronForward, fill: 1),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildEmptyCountryCard(
+    BuildContext context, {
+    required int totalConfigs,
+    required int countryCount,
+    required int profileCount,
+  }) {
+    final localizations = context.appLocalizations;
+    return Card(
+      radius: AppCorner.xl,
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: _DokiMetric(
+                    glyph: AppGlyphs.layers,
+                    value: totalConfigs.toString(),
+                    label: localizations.dokiConfigCount,
+                  ),
+                ),
+                Expanded(
+                  child: _DokiMetric(
+                    glyph: AppGlyphs.proxies,
+                    value: countryCount.toString(),
+                    label: localizations.dokiCountryCount,
+                  ),
+                ),
+                Expanded(
+                  child: _DokiMetric(
+                    glyph: AppGlyphs.profiles,
+                    value: profileCount.toString(),
+                    label: localizations.dokiProfileCount,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            Text(
+              countryCount > 0
+                  ? localizations.dokiMapSummary
+                  : localizations.dokiNoCountriesDetected,
+              style: AppTextStyle.headline.of(context, emphasized: true),
+              textAlign: TextAlign.center,
+            ),
+            if (countryCount == 0) ...[
+              const SizedBox(height: 6),
+              Text(
+                localizations.dokiNoCountriesDetectedDescription,
+                style: AppTextStyle.footnote.of(context).toLighter,
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 12),
+              TonalButton(
+                glyph: AppGlyphs.profiles,
+                label: localizations.dokiConfigs,
+                onPressed: _openProfiles,
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCountryList(
+    BuildContext context,
+    List<_DokiCountrySummary> summaries, {
+    required bool isPersian,
+  }) {
+    final localizations = context.appLocalizations;
+    if (summaries.isEmpty) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            spacing: 8,
+            children: [
+              const GlyphIcon(AppGlyphs.proxies, size: 36),
+              Text(
+                localizations.dokiNoCountriesDetected,
+                style: AppTextStyle.headline.of(context, emphasized: true),
+                textAlign: TextAlign.center,
+              ),
+              Text(
+                localizations.dokiNoCountriesDetectedDescription,
+                style: AppTextStyle.footnote.of(context).toLighter,
+                textAlign: TextAlign.center,
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    return ListView.separated(
+      padding: const EdgeInsetsDirectional.fromSTEB(16, 8, 16, 24),
+      itemCount: summaries.length,
+      separatorBuilder: (_, _) => const SizedBox(height: 8),
+      itemBuilder: (context, index) {
+        final summary = summaries[index];
+        return Card(
+          radius: AppCorner.lg,
+          onPressed: () {
+            _selectCountry(summary.country.code);
+            _openCountryServers(summary);
+          },
+          child: ListItem(
+            leading: EmojiText(
+              summary.country.flagEmoji,
+              style: AppTextStyle.title2.of(context),
+            ),
+            title: Text(
+              summary.country.displayName(persian: isPersian),
+              style: AppTextStyle.headline.of(context),
+            ),
+            subtitle: Text(
+              '${summary.count} ${localizations.dokiConfigCount}',
+              style: AppTextStyle.footnote.of(context).toLighter,
+            ),
+            trailing: Text(
+              summary.bestDelay == null
+                  ? localizations.dokiPingUnavailable
+                  : '${summary.bestDelay} ms',
+              style: AppTextStyle.subheadline
+                  .of(context, emphasized: true)
+                  .copyWith(
+                    color: summary.bestDelay == null
+                        ? context.colorScheme.onSurfaceVariant
+                        : context.colorScheme.success,
+                  ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _DokiQuickMenuSheet extends StatelessWidget {
+  const _DokiQuickMenuSheet({
+    required this.onSelect,
+    required this.onShowNetworkStats,
+  });
+
+  final ValueChanged<PageLabel> onSelect;
+  final VoidCallback onShowNetworkStats;
+
+  @override
+  Widget build(BuildContext context) {
+    final localizations = context.appLocalizations;
+    return Scaffold(
+      title: localizations.dokiMenu,
+      body: ListView(
+        padding: const EdgeInsetsDirectional.fromSTEB(16, 8, 16, 24),
+        children: [
+          ListItem(
+            leading: const GlyphIcon(AppGlyphs.settings),
+            title: Text(localizations.dokiSettings),
+            onTap: () => onSelect(PageLabel.tools),
+          ),
+          ListItem(
+            leading: const GlyphIcon(AppGlyphs.nodeGroup),
+            title: Text(localizations.dokiRouting),
+            onTap: () => onSelect(PageLabel.proxies),
+          ),
+          ListItem(
+            leading: const GlyphIcon(AppGlyphs.profiles),
+            title: Text(localizations.profiles),
+            onTap: () => onSelect(PageLabel.profiles),
+          ),
+          ListItem(
+            leading: const GlyphIcon(AppGlyphs.dashboard),
+            title: Text(localizations.dokiNetworkStats),
+            onTap: onShowNetworkStats,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _DokiMetric extends StatelessWidget {
+  const _DokiMetric({
+    required this.glyph,
+    required this.value,
+    required this.label,
+    this.valueColor,
+  });
+
+  final Glyph glyph;
+  final String value;
+  final String label;
+  final Color? valueColor;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      spacing: 5,
+      children: [
+        GlyphIcon(glyph, color: context.colorScheme.primary),
+        Text(
+          value,
+          style: AppTextStyle.title2
+              .of(context, emphasized: true)
+              .copyWith(color: valueColor),
+          textAlign: TextAlign.center,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+        Text(
+          label,
+          style: AppTextStyle.footnote.of(context).toLighter,
+          textAlign: TextAlign.center,
+        ),
+      ],
+    );
+  }
+}
+
+class _DokiCountryServersSheet extends ConsumerWidget {
+  const _DokiCountryServersSheet({required this.summary});
+
+  final _DokiCountrySummary summary;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final localizations = context.appLocalizations;
+    final isPersian = localizations.localeName == 'fa';
+    final resolved = [
+      for (final entry in summary.entries)
+        _DokiResolvedProxy(
+          entry: entry,
+          delay: ref.watch(
+            delayProvider(
+              proxyName: entry.proxy.name,
+              testUrl: entry.group.testUrl,
+            ),
+          ),
+        ),
+    ];
+    final selectable = resolved
+        .where(
+          (entry) =>
+              entry.entry.group.type == GroupType.Selector ||
+              entry.entry.group.type.isComputedSelected,
+        )
+        .toList();
+    selectable.sort((a, b) {
+      final aDelay = a.delay ?? 1 << 30;
+      final bDelay = b.delay ?? 1 << 30;
+      return aDelay.compareTo(bDelay);
+    });
+    final measured = selectable
+        .where((entry) => entry.delay != null && entry.delay! > 0)
+        .toList();
+    final best = measured.isEmpty ? null : measured.first;
+    final isRunning = ref.watch(isStartProvider);
+
+    return Scaffold(
+      title: summary.country.displayName(persian: isPersian),
+      body: ListView(
+        padding: const EdgeInsetsDirectional.fromSTEB(16, 8, 16, 24),
+        children: [
+          Card(
+            radius: AppCorner.xl,
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                spacing: 14,
+                children: [
+                  Row(
+                    children: [
+                      EmojiText(
+                        summary.country.flagEmoji,
+                        style: AppTextStyle.title1.of(context),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Text(
+                          summary.country.displayName(persian: isPersian),
+                          style: AppTextStyle.title2.of(
+                            context,
+                            emphasized: true,
+                          ),
+                        ),
+                      ),
+                      Chip(label: localizations.dokiAvailable),
+                    ],
+                  ),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: _DokiMetric(
+                          glyph: AppGlyphs.layers,
+                          value: summary.count.toString(),
+                          label: localizations.dokiConfigCount,
+                        ),
+                      ),
+                      Expanded(
+                        child: _DokiMetric(
+                          glyph: AppGlyphs.speed,
+                          value: summary.bestDelay == null
+                              ? localizations.dokiPingUnavailable
+                              : '${summary.bestDelay} ms',
+                          label: localizations.dokiBestPing,
+                          valueColor: summary.bestDelay == null
+                              ? null
+                              : context.colorScheme.success,
+                        ),
+                      ),
+                    ],
+                  ),
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton(
+                      onPressed: best == null
+                          ? null
+                          : () async {
+                              await ref
+                                  .read(proxiesActionProvider.notifier)
+                                  .changeProxy(
+                                    groupName: best.entry.group.name,
+                                    proxyName: best.entry.proxy.name,
+                                  );
+                              final selectedProxy = ref.read(
+                                selectedProxyNameProvider(
+                                  best.entry.group.name,
+                                ),
+                              );
+                              if (selectedProxy != best.entry.proxy.name) {
+                                return;
+                              }
+                              if (!isRunning) {
+                                ref
+                                    .read(commonActionProvider.notifier)
+                                    .toggleRunning();
+                              }
+                              if (context.mounted) {
+                                Navigator.of(context).pop();
+                              }
+                            },
+                      child: Text(localizations.dokiConnectBestServer),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 14),
+          TonalButton(
+            glyph: AppGlyphs.speed,
+            label: localizations.dokiTestPings,
+            onPressed: () => _testCountryPings(ref),
+          ),
+          const SizedBox(height: 18),
+          Text(
+            localizations.dokiServers,
+            style: AppTextStyle.title2.of(context, emphasized: true),
+          ),
+          const SizedBox(height: 8),
+          if (resolved.isEmpty)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 24),
+              child: Text(
+                localizations.dokiNoServers,
+                style: AppTextStyle.body.of(context).toLighter,
+                textAlign: TextAlign.center,
+              ),
+            ),
+          for (final resolvedProxy in resolved)
+            _DokiServerRow(
+              resolved: resolvedProxy,
+              onPressed: () {
+                final group = resolvedProxy.entry.group;
+                if (group.type == GroupType.Selector ||
+                    group.type.isComputedSelected) {
+                  _selectProxy(ref, resolvedProxy.entry);
+                  Navigator.of(context).pop();
+                }
+              },
+            ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _testCountryPings(WidgetRef ref) async {
+    final byTestUrl = <String?, List<Proxy>>{};
+    for (final entry in summary.entries) {
+      byTestUrl.putIfAbsent(entry.group.testUrl, () => []).add(entry.proxy);
+    }
+    final action = ref.read(proxiesActionProvider.notifier);
+    for (final batch in byTestUrl.entries) {
+      await action.delayTest(batch.value, batch.key);
+    }
+  }
+
+  void _selectProxy(WidgetRef ref, _DokiCountryProxy entry) {
+    selectGroupProxy(
+      ref,
+      groupName: entry.group.name,
+      groupType: entry.group.type,
+      proxyName: entry.proxy.name,
+    );
+  }
+}
+
+class _DokiServerRow extends ConsumerWidget {
+  const _DokiServerRow({required this.resolved, required this.onPressed});
+
+  final _DokiResolvedProxy resolved;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final group = resolved.entry.group;
+    final proxy = resolved.entry.proxy;
+    final selectable = group.type == GroupType.Selector ||
+        group.type.isComputedSelected;
+    final selected = ref.watch(selectedProxyNameProvider(group.name)) ==
+        proxy.name;
+    final delay = resolved.delay;
+    final localizations = context.appLocalizations;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Card(
+        radius: AppCorner.lg,
+        isSelected: selected,
+        onPressed: selectable ? onPressed : null,
+        child: ListItem(
+          leading: GlyphIcon(
+            AppGlyphs.connections,
+            color: selected
+                ? context.colorScheme.primary
+                : context.colorScheme.onSurfaceVariant,
+          ),
+          title: EmojiText(
+            proxy.name,
+            style: AppTextStyle.headline.of(context),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+          subtitle: Text(
+            '${localizations.dokiProtocol}: ${proxy.type.toUpperCase()}',
+            style: AppTextStyle.footnote.of(context).toLighter,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+          trailing: Text(
+            delay == null || delay <= 0
+                ? localizations.dokiPingUnavailable
+                : '$delay ms',
+            style: AppTextStyle.subheadline
+                .of(context, emphasized: true)
+                .copyWith(
+                  color: delay == null || delay <= 0
+                      ? context.colorScheme.onSurfaceVariant
+                      : context.colorScheme.success,
+                ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _DokiCountryBucket {
+  _DokiCountryBucket(this.country);
+
+  final DokiCountry country;
+  final Set<String> proxyNames = {};
+  final List<_DokiCountryProxy> entries = [];
+  int? bestDelay;
+}
+
+class _DokiCountrySummary {
+  const _DokiCountrySummary({
+    required this.country,
+    required this.count,
+    required this.bestDelay,
+    required this.entries,
+  });
+
+  final DokiCountry country;
+  final int count;
+  final int? bestDelay;
+  final List<_DokiCountryProxy> entries;
+}
+
+class _DokiCountryProxy {
+  const _DokiCountryProxy({required this.group, required this.proxy});
+
+  final Group group;
+  final Proxy proxy;
+}
+
+class _DokiResolvedProxy {
+  const _DokiResolvedProxy({required this.entry, required this.delay});
+
+  final _DokiCountryProxy entry;
+  final int? delay;
+}
+
+class _DokiCountryPolygon {
+  const _DokiCountryPolygon({required this.code, required this.path});
+
+  final String code;
+  final Path path;
+}
+
+enum _DokiMapTab { map, countries, configs }
+
+class _DokiWorldMapPainter extends CustomPainter {
+  const _DokiWorldMapPainter({
+    required this.polygons,
+    required this.selectedCountryCode,
+    required this.landColor,
+    required this.borderColor,
+    required this.selectedColor,
+  });
+
+  final List<_DokiCountryPolygon> polygons;
+  final String? selectedCountryCode;
+  final Color landColor;
+  final Color borderColor;
+  final Color selectedColor;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.save();
+    canvas.scale(size.width / _mapWidth, size.height / _mapHeight);
+    if (polygons.isEmpty) {
+      _paintFallbackContinents(canvas);
+    } else {
+      final landPaint = Paint()..style = PaintingStyle.fill;
+      final borderPaint = Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.15
+        ..strokeJoin = StrokeJoin.round
+        ..color = borderColor;
+      for (final polygon in polygons) {
+        landPaint.color = polygon.code == selectedCountryCode
+            ? selectedColor
+            : landColor;
+        canvas.drawPath(polygon.path, landPaint);
+        canvas.drawPath(polygon.path, borderPaint);
+      }
+    }
+    canvas.restore();
+  }
+
+  void _paintFallbackContinents(Canvas canvas) {
+    const continents = <List<Offset>>[
+      [
+        Offset(54, 130), Offset(78, 99), Offset(117, 75), Offset(163, 68),
+        Offset(203, 87), Offset(235, 116), Offset(248, 145), Offset(229, 169),
+        Offset(218, 196), Offset(194, 215), Offset(177, 245), Offset(158, 228),
+        Offset(140, 202), Offset(117, 188), Offset(103, 166), Offset(80, 157),
+      ],
+      [
+        Offset(270, 73), Offset(301, 60), Offset(335, 76), Offset(333, 105),
+        Offset(312, 127), Offset(286, 119),
+      ],
+      [
+        Offset(237, 237), Offset(263, 247), Offset(286, 272), Offset(293, 300),
+        Offset(280, 332), Offset(267, 363), Offset(254, 398), Offset(238, 431),
+        Offset(224, 407), Offset(218, 378), Offset(206, 347), Offset(205, 316),
+        Offset(215, 284),
+      ],
+      [
+        Offset(405, 116), Offset(430, 94), Offset(463, 88), Offset(488, 103),
+        Offset(515, 91), Offset(545, 83), Offset(575, 92), Offset(605, 83),
+        Offset(640, 92), Offset(672, 95), Offset(705, 105), Offset(738, 112),
+        Offset(770, 126), Offset(800, 142), Offset(815, 163), Offset(790, 180),
+        Offset(764, 171), Offset(743, 188), Offset(714, 181), Offset(693, 198),
+        Offset(666, 194), Offset(644, 206), Offset(618, 190), Offset(596, 183),
+        Offset(575, 200), Offset(550, 210), Offset(526, 190), Offset(503, 182),
+        Offset(481, 190), Offset(459, 174), Offset(438, 160), Offset(419, 145),
+      ],
+      [
+        Offset(448, 205), Offset(478, 194), Offset(506, 210), Offset(520, 238),
+        Offset(508, 269), Offset(496, 302), Offset(478, 338), Offset(459, 353),
+        Offset(444, 325), Offset(433, 294), Offset(430, 265), Offset(436, 235),
+      ],
+      [
+        Offset(757, 205), Offset(780, 208), Offset(801, 222), Offset(823, 226),
+        Offset(845, 245), Offset(835, 260), Offset(814, 252), Offset(796, 237),
+        Offset(775, 231),
+      ],
+      [
+        Offset(815, 325), Offset(852, 312), Offset(891, 327), Offset(913, 352),
+        Offset(900, 382), Offset(870, 397), Offset(838, 383), Offset(818, 355),
+      ],
+    ];
+    final fill = Paint()
+      ..color = landColor
+      ..style = PaintingStyle.fill;
+    final border = Paint()
+      ..color = borderColor
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.2;
+    for (final points in continents) {
+      final path = Path()..moveTo(points.first.dx, points.first.dy);
+      for (final point in points.skip(1)) {
+        path.lineTo(point.dx, point.dy);
+      }
+      path.close();
+      canvas.drawPath(path, fill);
+      canvas.drawPath(path, border);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _DokiWorldMapPainter oldDelegate) =>
+      !identical(polygons, oldDelegate.polygons) ||
+      selectedCountryCode != oldDelegate.selectedCountryCode ||
+      landColor != oldDelegate.landColor ||
+      borderColor != oldDelegate.borderColor ||
+      selectedColor != oldDelegate.selectedColor;
+}

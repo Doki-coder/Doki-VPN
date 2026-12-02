@@ -3,6 +3,7 @@ export 'access.dart';
 export 'backup_and_restore.dart';
 export 'connection/requests.dart';
 export 'dashboard/dashboard.dart';
+export 'dashboard/doki_map.dart';
 export 'developer.dart';
 export 'disclaimer.dart';
 export 'logs.dart';

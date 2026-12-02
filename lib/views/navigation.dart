@@ -3,6 +3,7 @@ import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/ui/icons/app_glyphs.dart';
 import 'package:fl_clash/views/views.dart';
+import 'package:flutter/foundation.dart';
 
 class Navigation implements NavigationPort {
   static Navigation? _instance;
@@ -13,6 +14,54 @@ class Navigation implements NavigationPort {
     bool hasProxies = false,
     bool capturing = false,
   }) {
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      return [
+        NavigationItem(
+          glyph: AppGlyphs.dashboard,
+          label: PageLabel.dashboard,
+          builder: (_) => const DokiMapView(),
+          modes: [NavigationItemMode.mobile, NavigationItemMode.desktop],
+        ),
+        NavigationItem(
+          glyph: AppGlyphs.profiles,
+          label: PageLabel.profiles,
+          builder: (_) => const ProfilesView(),
+          modes: [NavigationItemMode.mobile, NavigationItemMode.desktop],
+        ),
+        NavigationItem(
+          glyph: AppGlyphs.proxies,
+          label: PageLabel.proxies,
+          builder: (_) => const ProxiesView(),
+          modes: [NavigationItemMode.mobile, NavigationItemMode.desktop],
+        ),
+        NavigationItem(
+          glyph: AppGlyphs.settings,
+          label: PageLabel.tools,
+          builder: (_) => const ToolsView(),
+          modes: [NavigationItemMode.mobile, NavigationItemMode.desktop],
+        ),
+        NavigationItem(
+          glyph: AppGlyphs.requests,
+          label: PageLabel.requests,
+          builder: (_) => const RequestsView(),
+          modes: capturing
+              ? [NavigationItemMode.more]
+              : [NavigationItemMode.moreFull],
+        ),
+        NavigationItem(
+          glyph: AppGlyphs.resources,
+          label: PageLabel.resources,
+          builder: (_) => const ResourcesView(),
+          modes: [NavigationItemMode.more],
+        ),
+        NavigationItem(
+          glyph: AppGlyphs.logs,
+          label: PageLabel.logs,
+          builder: (_) => const LogsView(),
+          modes: openLogs ? [NavigationItemMode.more] : [],
+        ),
+      ];
+    }
     return [
       NavigationItem(
         glyph: AppGlyphs.dashboard,
