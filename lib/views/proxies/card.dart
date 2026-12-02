@@ -3,6 +3,7 @@ import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/providers/providers.dart';
 import 'package:fl_clash/state.dart';
+import 'package:fl_clash/views/doki_glass.dart';
 import 'package:fl_clash/ui/icons/icons.dart';
 import 'package:fl_clash/widgets/widgets.dart';
 import 'package:flutter/widgets.dart';
@@ -189,6 +190,46 @@ class ProxyCard extends ConsumerWidget {
             (profile) => profile?.type == ProfileType.custom,
           ),
         );
+        final cardContent = Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              spacing: 4,
+              children: [
+                Expanded(child: proxyNameText),
+                if (pinned)
+                  SelectionBadge(glyph: Glyphs.pin, tonal: !inUse)
+                else if (inUse)
+                  const SelectionBadge(),
+              ],
+            ),
+            const SizedBox(height: 8),
+            details,
+          ],
+        );
+        final card = system.isAndroid
+            ? DokiGlassSurface(
+                key: key,
+                radius: 18,
+                selected: inUse,
+                onTap: () => _handleSelect(ref),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 12,
+                ),
+                child: cardContent,
+              )
+            : Card(
+                radius: AppCorner.lg,
+                enterActionsOnRight: true,
+                key: key,
+                onPressed: () => _handleSelect(ref),
+                isSelected: inUse,
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                child: cardContent,
+              );
         return ContextMenuRegion(
           menuItems: _menuItems(
             context,
@@ -197,33 +238,7 @@ class ProxyCard extends ConsumerWidget {
             pinned: pinned,
             addable: _isAddableToLocal(proxy, isCustomProfile: isCustomProfile),
           ),
-          child: Card(
-            radius: AppCorner.lg,
-            enterActionsOnRight: true,
-            key: key,
-            onPressed: () => _handleSelect(ref),
-            isSelected: inUse,
-            padding: const EdgeInsets.symmetric(horizontal: 12),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  spacing: 4,
-                  children: [
-                    Expanded(child: proxyNameText),
-                    if (pinned)
-                      SelectionBadge(glyph: Glyphs.pin, tonal: !inUse)
-                    else if (inUse)
-                      const SelectionBadge(),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                details,
-              ],
-            ),
-          ),
+          child: card,
         );
       },
     );
