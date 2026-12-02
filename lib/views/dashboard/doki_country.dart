@@ -257,7 +257,7 @@ DokiCountry? detectDokiCountry(String proxyName) {
         if (normalized.contains(candidate)) return country;
       } else {
         final pattern = RegExp(
-          '(^|[^a-z0-9])${RegExp.escape(candidate)}([^a-z0-9]|$)',
+          '(^|[^a-z0-9])${RegExp.escape(candidate)}([^a-z0-9]|\$)',
           caseSensitive: false,
         );
         if (pattern.hasMatch(normalized)) return country;
