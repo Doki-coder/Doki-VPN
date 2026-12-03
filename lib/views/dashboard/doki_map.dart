@@ -72,7 +72,7 @@ Color _dokiPingColor(BuildContext context, int? delay) {
       expanded = false;
       for (final candidate in remaining.toList()) {
         final point = anchors[candidate]!;
-        if (cluster.any((code) => anchors[code]!.distanceTo(point) < 28)) {
+        if (cluster.any((code) => (anchors[code]! - point).distance < 28)) {
           cluster.add(candidate);
           remaining.remove(candidate);
           expanded = true;
@@ -1234,7 +1234,7 @@ class _DokiMarkerConnectorPainter extends CustomPainter {
       ..style = PaintingStyle.stroke;
     for (final entry in positions.entries) {
       final anchor = anchors[entry.key];
-      if (anchor == null || anchor.distanceTo(entry.value) < 4) continue;
+      if (anchor == null || (anchor - entry.value).distance < 4) continue;
       canvas.drawLine(anchor, entry.value, paint);
     }
   }
